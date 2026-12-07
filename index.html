@@ -237,4 +237,357 @@ for(const s of D.order){const el=addSec(s.id,s.title,secHTML(s.id));
 buildNav();
 document.querySelectorAll('[data-sym]').forEach(n=>{const [t,...rest]=n.dataset.sym.split('|');const o={};rest.forEach(kv=>{const [k,v]=kv.split('=');o[k]=v==='1'?true:v});n.innerHTML=symCard(t,o)});
 
+window.ASKBOB_CFG={"prefix":"mcsg_","examples":["what is a seal-in contact","how does an overload relay work","what is two-wire control","what does a normally closed contact do"]}
+;
+/* Ask Bob: offline "ask a question, find it in these notes" helper.
+   No network, no AI service. It ranks sentences already in this page (BM25 plus synonyms),
+   shows the best 1 to 3 word for word, and highlights the sentence in place.
+   Config comes from window.ASKBOB_CFG = {prefix, examples, syn, skip, weights}. */
+(function(){
+'use strict';
+const CFG=window.ASKBOB_CFG||{};
+const PFX=CFG.prefix||'ab_';
+const store={get(k,d){try{const v=localStorage.getItem(PFX+'bob_'+k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem(PFX+'bob_'+k,JSON.stringify(v))}catch(e){}}};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+/* ---------- text tools ---------- */
+const STOP=new Set(('a an the of to in on at for from by with without and or but nor so if then than that this these those it its is are was were be been being am do does did done doing have has had having can could should would will shall may might must '+
+ 'what whats which who whom whose when where why how whether many much more most some any each every both all other another such own same very just also only too about into over under again further once here there '+
+ 'i me my we us our you your he she they them their his her him tell show explain give list say said says mean means meant meaning define defined definition describe please help need needs want find look know called call name '+
+ 'turn turns calculate find determine stand stands work works working use used uses using get gets make makes made one two like really actually something thing things way ways etc ie eg s t d ll re ve m o').split(/\s+/));
+function stem(w){
+  if(w.length<4||/^\d/.test(w))return w;
+  if(/ies$/.test(w)&&w.length>4)w=w.slice(0,-3)+'y';
+  else if(/sses$/.test(w))w=w.slice(0,-2);
+  else if(/(xes|ches|shes|ses|zes)$/.test(w))w=w.slice(0,-2);
+  else if(/s$/.test(w)&&!/(ss|us|is)$/.test(w))w=w.slice(0,-1);
+  if(w.length>5&&/ing$/.test(w))w=w.slice(0,-3);
+  else if(w.length>4&&/ed$/.test(w))w=w.slice(0,-2);
+  if(w.length>6&&/ion$/.test(w))w=w.slice(0,-3);
+  if(w.length>5&&/ly$/.test(w))w=w.slice(0,-2);
+  if(w.length>3&&/e$/.test(w))w=w.slice(0,-1);
+  if(w.length>3&&/([^aeiouls])\1$/.test(w))w=w.slice(0,-1);
+  return w}
+const rawToks=s=>(String(s).toLowerCase().replace(/[\u2019']/g,'').match(/[a-z]+|\d+(?:\.\d+)?/g)||[]);
+const docToks=s=>rawToks(s).filter(t=>!STOP.has(t)).map(stem);
+
+/* ---------- synonyms and trade abbreviations ---------- */
+const SYN=[
+['ocp','ocpd','overcurrent protection','overcurrent protective device','overcurrent protective devices','overcurrent device','overcurrent devices'],
+['gfci','gfi','ground fault circuit interrupter','ground fault circuit interrupters','ground fault interrupter'],
+['afci','arc fault circuit interrupter','arc fault'],
+['cb','mcb','breaker','circuit breaker'],
+['lm','lumen'],['lx','lux'],['fc','footcandle','foot candle'],
+['hid','high intensity discharge'],['mh','metal halide'],['hps','high pressure sodium'],['lps','low pressure sodium'],['mv','mercury vapour','mercury vapor'],
+['cfl','compact fluorescent'],['led','light emitting diode'],['cri','colour rendering index','color rendering index','colour rendering','color rendering'],
+['cct','correlated colour temperature','colour temperature','color temperature'],['bf','ballast factor'],
+['lpw','lumens per watt','luminous efficacy','efficacy'],['fixture','luminaire','light fitting'],['lamp','bulb','light bulb'],
+['aic','interrupting rating','interrupting capacity','ampere interrupting capacity','short circuit rating'],
+['fla','flc','full load amps','full load current','full load amperes'],['lra','lrc','locked rotor current','locked rotor amps'],
+['ol','overload','overload relay'],['nc','normally closed','n c'],['no','normally open','n o'],
+['vfd','variable frequency drive','variable speed drive','adjustable speed drive','asd'],['plc','programmable logic controller','programmable controller'],
+['cec','canadian electrical code'],['awg','american wire gauge','wire gauge'],['hp','horsepower'],['kw','kilowatt'],['kva','kilovolt amp','kilovolt amps'],
+['ma','milliamp','milliampere','milli amp'],['amp','ampere','amperage'],['v','volt','voltage'],['ohm','resistance'],['pf','power factor'],
+['gnd','ground','grounding','earthing','bonding'],['hv','high voltage'],['lv','low voltage'],['thermostat','tstat'],
+['hvac','heating ventilation air conditioning','heating and cooling'],['rtu','rooftop unit'],['ac','alternating current'],['dc','direct current'],
+['scr','silicon controlled rectifier'],['bjt','bipolar junction transistor'],['rms','root mean square'],['xfmr','transformer'],['ckt','circuit'],
+['dwg','drawing','print'],['sld','single line diagram','one line diagram','single line','one line','riser diagram'],['turns ratio','transformer ratio'],['nts','not to scale'],['typ','typical'],
+['section line','cutting plane line','cutting plane'],['elev','elevation'],['emt','electrical metallic tubing'],['rmc','rigid metal conduit'],
+['dsi','direct spark ignition','direct spark'],['hsi','hot surface igniter','hot surface ignition'],['btu','british thermal unit'],
+['hx','heat exchanger'],['co','carbon monoxide'],['pb','push button','pushbutton'],['sw','switch'],['ic','integrated circuit'],
+['fwd','forward bias','forward biased'],['rev','reverse bias','reverse biased'],['emi','electromagnetic interference']
+].concat(CFG.syn||[]);
+const SYNG=SYN.map(g=>g.map(p=>({raw:rawToks(p),st:docToks(p)})).filter(x=>x.raw.length&&x.st.length));
+
+/* ---------- indexing ---------- */
+const SKIP_TAG='script,style,svg,select,option,button,textarea,input,noscript,.src,.bobui,figcaption,.figs,.nofig,.figtap,.key,.wk,.unv';
+const BLOCK='p,li,dd,dt,div,pre,blockquote,figcaption,section,details,summary,label,h1,h2,h3,h4,h5,h6';
+const HEAD='h1,h2,h3,h4,h5,h6,summary,.saq,.qt,.qh';
+function secKind(id){
+  if((CFG.skip||[]).indexOf(id)>=0)return null;
+  if(/quiz|selftest|hubchk|test$/i.test(id))return null;
+  if(/flash/i.test(id))return 'flash';
+  if(/short|analy|draw/i.test(id))return 'short';
+  if(/calc/i.test(id))return 'calc';
+  if(id==='plan'||/plan$/.test(id))return 'plan';
+  return 'notes'}
+const KW=Object.assign({notes:1,flash:.82,short:.78,calc:.7,plan:.3},CFG.weights||{});
+function secLabel(sec){
+  const a=document.querySelector('#nav a[href="#'+sec.id+'"]');let t=a?a.textContent.trim():((sec.querySelector('h2')||{}).textContent||sec.id);
+  if(a){let p=a.previousElementSibling;while(p&&!p.classList.contains('ng'))p=p.previousElementSibling;if(p)t=p.textContent.trim()+': '+t}
+  return t}
+const norm=s=>String(s).replace(/\s+/g,' ').trim();
+function extractUnits(sec){
+  const units=new Map();let head='',lastHead=null;
+  const tw=document.createTreeWalker(sec,NodeFilter.SHOW_TEXT,null);
+  let n;
+  while((n=tw.nextNode())){
+    const v=n.nodeValue;if(!v||!/\S/.test(v))continue;
+    const pe=n.parentElement;if(!pe||pe.closest(SKIP_TAG))continue;
+    const fcEl=pe.closest('.fc');
+    if(fcEl&&pe.closest('.mut'))continue;
+    const h=pe.closest(HEAD);
+    if(h&&!/^show (answer|solution)/i.test(h.textContent.trim())&&h!==lastHead){lastHead=h;head=norm(h.textContent)}
+    let u=fcEl||(pe.closest('td,th')?pe.closest('tr'):null)||pe.closest(BLOCK)||sec;
+    let rec=units.get(u);
+    if(!rec){rec={el:u,parts:[],text:'',head:head,isFc:!!fcEl,isRow:u.tagName==='TR',isQ:!!(h&&/saq|qt/.test(h.className||'')),isHead:!!(h&&!/saq|qt/.test(h.className||''))};units.set(u,rec)}
+    let sep='';
+    if(rec.parts.length){
+      const prev=rec.parts[rec.parts.length-1].node.parentElement;
+      if(rec.isRow){const a=prev.closest('td,th'),b=pe.closest('td,th');if(a!==b)sep=' | '}
+      else if(rec.isFc){const a=prev.closest('.fcf,.fcb'),b=pe.closest('.fcf,.fcb');if(a!==b)sep=': '}
+    }
+    rec.text+=sep;rec.parts.push({node:n,start:rec.text.length,end:rec.text.length+v.length});rec.text+=v;
+  }
+  const arr=Array.from(units.values());arr.forEach(r=>{if(r.isRow&&r.parts.length){const c=r.parts[0].node.parentElement.closest('td,th');if(c){r.head=norm(c.textContent);r.rowTerm=true}}});return arr}
+const ABBR=new Set(['e.g','i.e','etc','vs','no','fig','sec','approx','max','min','ca','dr','mr','rev','eg','ie','cf','incl','ref','nos','dia','typ','min','sq']);
+function sentences(text,whole){
+  const out=[];
+  if(whole){const m=text.match(/^\s*([\s\S]*?)\s*$/);const s=text.indexOf(m[1]);if(m[1])out.push([s,s+m[1].length]);return out}
+  const re=/[.!?]+["')\]]*\s+/g;let start=0,m;
+  const push=(s,e)=>{while(s<e&&/\s/.test(text[s]))s++;while(e>s&&/\s/.test(text[e-1]))e--;if(e>s)out.push([s,e])};
+  while((m=re.exec(text))){
+    const endp=m.index+m[0].length;const before=text.slice(start,m.index+1);
+    const w=(before.match(/([A-Za-z.]+)[.!?]*$/)||[,''])[1].toLowerCase().replace(/\.$/,'');
+    const next=text.charAt(endp);
+    if(ABBR.has(w)||/^[A-Z]$/.test(w.toUpperCase())&&w.length===1)continue;
+    if(/[a-z]/.test(next))continue;
+    push(start,m.index+m[0].replace(/\s+$/,'').length);start=endp}
+  push(start,text.length);return out}
+
+let IDX=null;
+function build(){
+  const docs=[],df=new Map();let totalLen=0;
+  document.querySelectorAll('#main section').forEach(sec=>{
+    const kind=secKind(sec.id);if(!kind)return;
+    const label=secLabel(sec),secSet=new Set(docToks(label));
+    const units=extractUnits(sec);
+    units.forEach((u,ui)=>{
+      if(u.isHead)return;
+      const hs=new Set(docToks(u.head));
+      const ss=sentences(u.text,u.isFc||u.isRow&&u.text.length<420);
+      ss.forEach(([s,e],si)=>{
+        const text=u.text.slice(s,e);const toks=docToks(text);
+        if(!toks.length||!toks.some(t=>/[a-z]/.test(t)))return;
+        if(kind==='short'&&u.isQ)return;
+        if(/^(answer|source|check with instructor)\W*$/i.test(text.trim()))return;
+        const tf=new Map(),pos=new Map();rawToks(text).forEach((rt,i)=>{if(STOP.has(rt))return;const t=stem(rt);tf.set(t,(tf.get(t)||0)+1);if(!pos.has(t))pos.set(t,[]);pos.get(t).push(i)});
+        const w=KW[kind]*((CFG.secw||{})[sec.id]||1)*(u.isQ?.55:1)*(toks.length<3?.35:toks.length<4?.6:toks.length<5?.85:1);
+        docs.push({sec:sec.id,label,kind,ui,s,e,text:norm(text),utext:u.text,head:u.head,hs,secSet,tf,pos,len:toks.length,w,ord:docs.length});
+        totalLen+=toks.length;
+        new Set(toks).forEach(t=>df.set(t,(df.get(t)||0)+1));
+        hs.forEach(t=>{if(!tf.has(t))df.set(t,(df.get(t)||0)+1)});
+      });
+    });
+  });
+  IDX={docs,df,N:docs.length||1,avg:(totalLen/(docs.length||1))||1,vocab:Array.from(df.keys())};
+}
+const idf=t=>{const n=IDX.df.get(t)||0;return Math.log(1+(IDX.N-n+.5)/(n+.5))};
+function lev1(a,b){if(Math.abs(a.length-b.length)>1)return false;let i=0,j=0,d=0;while(i<a.length&&j<b.length){if(a[i]===b[j]){i++;j++;continue}if(++d>1)return false;if(a.length>b.length)i++;else if(a.length<b.length)j++;else{i++;j++}}return d+(a.length-i)+(b.length-j)<=1}
+
+/* ---------- query ---------- */
+function concepts(q){
+  const raw=rawToks(q);const covered=new Array(raw.length).fill(false);const out=[];
+  SYNG.forEach(g=>{
+    let hit=false;
+    g.forEach(p=>{
+      for(let i=0;i+p.raw.length<=raw.length;i++){
+        let ok=true;for(let k=0;k<p.raw.length;k++)if(raw[i+k]!==p.raw[k]){ok=false;break}
+        if(ok){hit=true;for(let k=0;k<p.raw.length;k++)covered[i+k]=true}
+      }});
+    if(hit){
+      // a single common word alone (like "no" or "air") must not drag in unrelated synonyms unless it is the only content
+      out.push({alts:g.map(p=>({st:p.st,w:1})),label:g[0].raw.join(' ')});
+    }});
+  const idxOf={};let prevIdx=-2;const pairs=[];
+  raw.forEach((t,i)=>{
+    if(covered[i]||STOP.has(t)){prevIdx=-2;return}
+    const st=stem(t);const alts=[{st:[st],w:1}];
+    idxOf[i]=out.length;if(prevIdx===i-1)pairs.push([idxOf[i-1],idxOf[i]]);prevIdx=i;
+    if(IDX&&!IDX.df.has(st)&&st.length>=5){IDX.vocab.forEach(v=>{if(v[0]===st[0]&&lev1(v,st))alts.push({st:[v],w:.8})})}
+    out.push({alts,label:t})});
+  // merge duplicate concepts
+  const seen=new Set();const res=out.filter(c=>{const k=c.alts.map(a=>a.st.join('_')).sort().join('|');if(seen.has(k))return false;seen.add(k);return true});res.pairs=res.length===out.length?pairs:[];return res}
+
+const K1=1.0,B=.75;
+function span(d,toks){ // smallest raw-word window holding all toks; negative result marks "in order and touching"
+  const lists=toks.map(t=>d.pos.get(t));if(lists.some(l=>!l))return {sp:1e9,ord:false};
+  let best=1e9,ord=false;
+  lists[0].forEach(p=>{let lo=p,hi=p,o=true,prev=p;for(let k=1;k<lists.length;k++){let bd=1e9,bp=p;lists[k].forEach(q=>{if(Math.abs(q-p)<bd){bd=Math.abs(q-p);bp=q}});if(bp!==prev+1)o=false;prev=bp;lo=Math.min(lo,bp);hi=Math.max(hi,bp)}if(hi-lo<best){best=hi-lo;ord=o}else if(hi-lo===best&&o)ord=true});
+  return {sp:best,ord}}
+function scoreDoc(d,cs,defQ){
+  let sum=0,den=0,got=0,textGot=0,far=0;
+  (cs.pairs||[]).forEach(([i,j])=>{const a=cs[i].alts[0].st[0],b=cs[j].alts[0].st[0];if(d.tf.has(a)&&d.tf.has(b)){const r=span(d,[a,b]);if(r.sp>4)far++;else{sum+=.5*(idf(a)+idf(b))*(r.ord?1:.5)}}});
+  cs.forEach(c=>{
+    let cden=0,best=0,bestText=0;
+    c.alts.forEach(a=>{
+      const avgIdf=a.st.reduce((x,t)=>x+idf(t),0)/a.st.length*(1+.3*(a.st.length-1));
+      cden=Math.max(cden,avgIdf*a.w);
+      let ok=true,mint=1e9,inText=true,adj=1;
+      a.st.forEach(t=>{const tft=d.tf.get(t)||0;const h=d.hs.has(t)?1:0,s=d.secSet.has(t)?1:0;if(!tft&&!h&&!s){ok=false}if(!tft&&!h)inText=false;mint=Math.min(mint,tft+.5*h+.25*s)});
+      if(!ok)return;
+      if(a.st.length>1&&inText){const r=span(d,a.st);if(r.sp>a.st.length+1)return;adj=r.ord?1.6:.8}
+      const sat=mint*(K1+1)/(mint+K1*(1-B+B*d.len/IDX.avg));
+      const v=avgIdf*a.w*sat*adj;if(v>best){best=v;bestText=inText?1:0}
+    });
+    den+=cden;sum+=best;if(best>0){got+=cden;textGot+=bestText*cden}
+  });
+  const cov=(den?got/den:0)*(far?Math.pow(.5,far):1),tcov=den?textGot/den:0;
+  let boost=1;
+  if(defQ&&cov>=.99){
+    let top=null,tv=-1;cs.forEach(c=>{const v=Math.max.apply(null,c.alts.map(a=>a.st.reduce((x,t)=>x+idf(t),0)/a.st.length));if(v>tv){tv=v;top=c}});
+    if(top){const mp=Math.min.apply(null,top.alts.map(a=>a.st.every(t=>d.pos.get(t))?Math.max.apply(null,a.st.map(t=>d.pos.get(t)[0])):99));if(mp===0)boost*=1.45;else if(mp<3)boost*=1.15}
+    if(/^[^.]{0,70}(:| = | is (a|an|the|when|where|used|one)\b| are | means | stands for | refers to | measures | unit of | defined as )/i.test(d.text))boost*=1.15}
+  return {score:sum*(.35+.65*cov)*(.8+.2*tcov)*d.w*boost,cov,tcov};
+}
+function jac(a,b){let i=0;a.tf.forEach((v,k)=>{if(b.tf.has(k))i++});const u=a.tf.size+b.tf.size-i;return u?i/u:0}
+function search(q){
+  if(!IDX)build();
+  const cs=concepts(q);
+  if(!cs.length)return {status:'empty',results:[],near:[],concepts:cs};
+  const defQ=/^\s*(what|whats|what's|define|meaning|explain|who)\b|\bmean\b|stand for|definition/i.test(q);
+  const scored=[];
+  IDX.docs.forEach(d=>{const r=scoreDoc(d,cs,defQ);if(r.cov>0)scored.push({d,score:r.score,cov:r.cov,tcov:r.tcov})});
+  scored.sort((a,b)=>b.score-a.score);
+  const need=cs.length===1?1:.6;
+  const strict=scored.filter(r=>r.cov>=need-.001&&(r.tcov>=.5||r.d.kind==='short'||r.d.kind==='calc'));
+  const pick=[];
+  for(const r of strict){
+    if(pick.length>=3)break;
+    if(pick.length&&r.score<.5*strict[0].score)break;
+    if(pick.some(p=>p.d.text===r.d.text||jac(p.d,r.d)>.75))continue;
+    if(pick.filter(p=>p.d.sec===r.d.sec&&p.d.ui===r.d.ui).length>=1&&pick.length<2&&strict.length>3){/* prefer a different passage for the second card */
+      const alt=strict.find(x=>x!==r&&!pick.some(p=>p.d.text===x.d.text)&&!(x.d.sec===r.d.sec&&x.d.ui===r.d.ui)&&x.score>=.5*r.score);
+      if(alt){pick.push(alt);continue}}
+    pick.push(r)}
+  if(pick.length)return {status:'ok',results:pick,near:[],concepts:cs};
+  // nothing good: closest topics from partial matches
+  const rel=scored.filter(r=>r.cov>=.5).slice(0,40),near=[],seen=new Set();
+  for(const r of rel){const k=r.d.sec+'|'+r.d.head;if(seen.has(k))continue;seen.add(k);near.push(r);if(near.length>=3)break}
+  return {status:near.length?'near':'none',results:[],near,concepts:cs}}
+
+/* ---------- highlight ---------- */
+function clearHL(){
+  document.querySelectorAll('mark.bobhl').forEach(m=>{const p=m.parentNode;if(!p)return;while(m.firstChild)p.insertBefore(m.firstChild,m);p.removeChild(m);p.normalize()});
+  document.querySelectorAll('.bobcard').forEach(e=>e.classList.remove('bobcard'));
+  pill.hidden=true}
+function reveal(el){
+  for(let p=el;p&&p!==document.body;p=p.parentElement){
+    if(p.tagName==='DETAILS')p.open=true;
+    if(p.hidden){p.hidden=false;const cq=p.closest('.cq');if(cq){const b=cq.querySelector('.sb');if(b)b.textContent='Hide solution'}}
+  }}
+function locate(r){
+  const sec=document.getElementById(r.d.sec);if(!sec)return null;
+  const find=()=>{const us=extractUnits(sec);let u=us[r.d.ui];if(u&&u.text===r.d.utext)return u;return us.find(x=>x.text===r.d.utext)||null};
+  let u=find();
+  if(!u){sec.querySelectorAll('select').forEach(s=>{if(s.value!==''&&s.querySelector('option[value=""]')){s.value='';s.dispatchEvent(new Event('change',{bubbles:true}))}});u=find()}
+  return u}
+function highlight(r){
+  clearHL();
+  const u=locate(r);if(!u)return {ok:false};
+  const a=r.d.s,b=r.d.e,marks=[];
+  u.parts.slice().reverse().forEach(p=>{
+    const s=Math.max(a,p.start),e=Math.min(b,p.end);
+    if(e<=s)return;
+    let ls=s-p.start,le=e-p.start;
+    const t=p.node.nodeValue;
+    while(ls<le&&/\s/.test(t[ls]))ls++;while(le>ls&&/\s/.test(t[le-1]))le--;
+    if(le<=ls)return;
+    const rg=document.createRange();rg.setStart(p.node,ls);rg.setEnd(p.node,le);
+    const m=document.createElement('mark');m.className='bobhl';
+    try{rg.surroundContents(m);marks.unshift(m)}catch(e2){}
+  });
+  if(!marks.length)return {ok:false};
+  if(u.el.classList&&u.el.classList.contains('fc')){u.el.classList.add('bobcard');if(marks.some(m=>m.closest('.fcb')))u.el.classList.add('flip')}
+  reveal(marks[0]);
+  pill.hidden=false;
+  const t=marks[0];
+  setTimeout(()=>{try{t.scrollIntoView({block:'center',behavior:'auto'})}catch(e){t.scrollIntoView()}},60);
+  return {ok:true,text:marks.map(m=>m.textContent).join(' ')}}
+
+/* ---------- UI ---------- */
+const css=`
+#bobBtn{position:fixed;right:14px;bottom:14px;width:48px;height:48px;border-radius:50%;background:var(--org,#d4621c);color:#fff;border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35);font:700 11px/1.05 system-ui,sans-serif;padding:0;z-index:90;cursor:pointer;opacity:.94;transition:transform .25s,opacity .25s}
+#bobBtn.left{right:auto;left:14px}
+#bobBtn.dim{opacity:.35;transform:translateX(26px)}#bobBtn.left.dim{transform:translateX(-26px)}
+#bobPanel{position:fixed;right:12px;bottom:70px;width:min(380px,calc(100vw - 24px));max-height:calc(100vh - 90px);max-height:calc(100dvh - 90px);overflow:auto;background:#fff;color:var(--ink,#1d2430);border:1px solid var(--line,#d9dde3);border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.3);z-index:95;padding:10px 12px;font:14px/1.4 system-ui,sans-serif}
+#bobPanel.left{right:auto;left:12px}
+#bobPanel[hidden]{display:none}
+#bobPanel .bobhd{display:flex;align-items:center;gap:6px}#bobPanel .bobhd b{font-size:16px}#bobPanel .bobhd small{color:var(--mut,#5d6675);font-size:11px;flex:1}
+#bobPanel .bobhd button{padding:2px 8px;font-size:14px;border:1px solid var(--line,#d9dde3);background:#fff;border-radius:5px;cursor:pointer}
+#bobPanel form{display:flex;gap:6px;margin:8px 0}
+#bobPanel input{flex:1;min-width:0;font-size:16px;padding:7px 8px;border:1px solid var(--line,#c9ced6);border-radius:6px}
+#bobPanel form button{padding:7px 12px;background:var(--org,#d4621c);color:#fff;border:0;border-radius:6px;font-size:14px;font-weight:600;cursor:pointer}
+#bobPanel .bobchips{display:flex;flex-wrap:wrap;gap:5px;margin:4px 0}
+#bobPanel .bobchips button{font-size:12px;padding:3px 8px;border:1px solid var(--line,#d9dde3);background:#f6f7f9;border-radius:12px;cursor:pointer;color:inherit}
+#bobPanel .bobsay{margin:6px 0 2px;font-weight:600}
+#bobPanel .bobcardr{border:1px solid var(--line,#d9dde3);border-left:4px solid #e8c547;border-radius:6px;padding:7px 9px;margin:7px 0;background:#fffdf0}
+#bobPanel .bobcardr .t{font-size:14px}
+#bobPanel .bobcardr .l{font-size:11px;color:var(--mut,#5d6675);margin:3px 0 5px}
+#bobPanel .bobcardr button{font-size:13px;padding:4px 10px;background:var(--navy,#1f3349);color:#fff;border:0;border-radius:5px;cursor:pointer}
+#bobPanel .bobmiss{margin:6px 0;color:var(--mut,#5d6675)}
+#bobPanel .bobmsg{font-size:12px;color:#8a5a00;margin:4px 0}
+#bobPill{position:fixed;right:70px;bottom:22px;z-index:90;background:#fff;border:1px solid #c9a400;color:#5a4600;border-radius:14px;padding:4px 10px;font:600 12px system-ui,sans-serif;box-shadow:0 1px 6px rgba(0,0,0,.3);cursor:pointer}
+#bobPill.left{right:auto;left:70px}#bobPill[hidden]{display:none}
+mark.bobhl{background:#ffe45c;color:inherit;border-radius:2px;box-shadow:0 0 0 2px #ffe45c;animation:bobflash 1.6s ease-out 1}
+.fc.bobcard{outline:3px solid #ffe45c;outline-offset:2px}
+@keyframes bobflash{0%{background:#ffb300;box-shadow:0 0 0 5px #ffb300}100%{background:#ffe45c;box-shadow:0 0 0 2px #ffe45c}}
+@media print{#bobBtn,#bobPanel,#bobPill{display:none}}`;
+const st=document.createElement('style');st.textContent=css;document.head.appendChild(st);
+const root=document.createElement('div');root.className='bobui';
+root.innerHTML=`<button id="bobBtn" type="button" aria-label="Ask Bob a question about these notes">Ask<br>Bob</button>
+<button id="bobPill" type="button" hidden>Clear highlight</button>
+<div id="bobPanel" role="dialog" aria-label="Ask Bob" hidden>
+ <div class="bobhd"><b>Ask Bob</b><small>looks in these notes only, works offline</small><button type="button" id="bobSide" title="Move the Bob button to the other side of the screen">&lt;&gt;</button><button type="button" id="bobX" aria-label="Close">x</button></div>
+ <form id="bobF" autocomplete="off"><input id="bobQ" type="text" placeholder="Ask in plain words" enterkeyhint="search" autocapitalize="off" spellcheck="false"><button type="submit">Ask</button></form>
+ <div class="bobchips" id="bobH"></div>
+ <div id="bobOut"></div>
+</div>`;
+document.body.appendChild(root);
+const btn=document.getElementById('bobBtn'),panel=document.getElementById('bobPanel'),pill=document.getElementById('bobPill'),inp=document.getElementById('bobQ'),out=document.getElementById('bobOut'),hist=document.getElementById('bobH');
+function side(){const l=store.get('side','right')==='left';[btn,panel,pill].forEach(e=>e.classList.toggle('left',l))}
+side();
+document.getElementById('bobSide').onclick=()=>{store.set('side',store.get('side','right')==='left'?'right':'left');side()};
+document.getElementById('bobX').onclick=()=>{panel.hidden=true};
+btn.onclick=()=>{panel.hidden=!panel.hidden;if(!panel.hidden){drawHist();if(!out.innerHTML)hello();setTimeout(()=>inp.focus(),50)}};
+pill.onclick=clearHL;
+let st_t=null;window.addEventListener('scroll',()=>{if(!panel.hidden)return;btn.classList.add('dim');clearTimeout(st_t);st_t=setTimeout(()=>btn.classList.remove('dim'),1100)},{passive:true});
+function drawHist(){const h=store.get('hist',[]);hist.innerHTML=h.length?'<span class="bobmsg" style="width:100%">Recent:</span>'+h.map((q,i)=>`<button type="button" data-i="${i}">${esc(q)}</button>`).join(''):''}
+hist.onclick=e=>{const b=e.target.closest('button');if(!b)return;const h=store.get('hist',[]);const q=h[+b.dataset.i];if(q){inp.value=q;ask(q)}};
+function hello(){const ex=CFG.examples||[];out.innerHTML='<div class="bobmsg">Ask a question in plain words. Bob finds the best sentences in these notes, quotes them word for word, and highlights them on the page. He only uses what is written here.</div>'+(ex.length?'<div class="bobchips">'+ex.map(q=>`<button type="button" data-ex="${esc(q)}">${esc(q)}</button>`).join('')+'</div>':'')}
+out.addEventListener('click',e=>{
+  const x=e.target.closest('[data-ex]');if(x){inp.value=x.dataset.ex;ask(x.dataset.ex);return}
+  const b=e.target.closest('[data-show]');if(!b)return;
+  const r=LAST.find?LAST[+b.dataset.show]:null;if(!r)return;
+  const res=highlight(r);
+  if(res.ok){panel.hidden=true}
+  else{b.insertAdjacentHTML('afterend','<div class="bobmsg">Bob could not find that spot on the page any more. Try asking again.</div>')}
+});
+let LAST=[];
+function clip(t,n){return t.length>n?t.slice(0,n).replace(/\s+\S*$/,'')+'...':t}
+function render(res,q){
+  let h='';
+  if(res.status==='ok'){
+    LAST=res.results;
+    h+=`<div class="bobsay">Bob found ${res.results.length>1?'these in the notes':'this in the notes'}:</div>`;
+    h+=res.results.map((r,i)=>`<div class="bobcardr"><div class="t">${esc(clip(r.d.text,420))}</div>${(r.d.kind==='short'||r.d.kind==='calc')&&r.d.head&&r.d.head!==r.d.text?'<div class="l">Question: '+esc(clip(r.d.head,160))+'</div>':''}<div class="l">From: ${esc(r.d.label)}${r.d.head&&r.d.head!==r.d.text&&r.d.kind!=='flash'?' (under "'+esc(clip(r.d.head,45))+'")':''}</div><button type="button" data-show="${i}">Show me</button></div>`).join('');
+    h+='<div class="bobmsg">These sentences are quoted from the guide. Check them against your own notes and the Hub.</div>'
+  }else{
+    LAST=res.near||[];
+    h+=`<div class="bobsay">Bob couldn't find that in these notes.</div>`;
+    if(res.status==='near'){h+='<div class="bobmiss">Closest topics, in case one of these helps:</div>'+res.near.map((r,i)=>`<div class="bobcardr"><div class="t">${esc(clip(r.d.head||r.d.text,120))}</div><div class="l">${esc(r.d.label)}</div><div class="l">${esc(clip(r.d.text,140))}</div><button type="button" data-show="${i}">Show me</button></div>`).join('')}
+    else{h+='<div class="bobmiss">Try different words, or one of these:</div>';const ex=CFG.examples||[];h+='<div class="bobchips">'+ex.map(x=>`<button type="button" data-ex="${esc(x)}">${esc(x)}</button>`).join('')+'</div>'}
+  }
+  out.innerHTML=h}
+function ask(q){
+  q=String(q||'').trim();if(!q)return null;
+  const res=search(q);
+  const h=store.get('hist',[]).filter(x=>x.toLowerCase()!==q.toLowerCase());h.unshift(q);store.set('hist',h.slice(0,6));
+  render(res,q);drawHist();return res}
+document.getElementById('bobF').onsubmit=e=>{e.preventDefault();ask(inp.value);inp.blur()};
+if('requestIdleCallback' in window)requestIdleCallback(()=>{try{if(!IDX)build()}catch(e){}});
+window.AskBob={ask:q=>{const r=ask(q);return r&&{status:r.status,results:r.results.map(x=>({text:x.d.text,label:x.d.label,sec:x.d.sec,score:+x.score.toFixed(2),cov:+x.cov.toFixed(2)})),near:r.near.map(x=>({text:x.d.text,label:x.d.label,head:x.d.head}))}},
+  show:i=>{const r=highlight(LAST[i]);if(r.ok)panel.hidden=true;return r},debug:q=>{if(!IDX)build();const cs=concepts(q);return {cs:cs.map(c=>c.alts.map(a=>a.st.join('_')+':'+a.w).join('/')),pairs:cs.pairs,top:IDX.docs.map(d=>({t:d.text.slice(0,100),r:scoreDoc(d,cs)})).filter(x=>x.r.score>0).sort((a,b)=>b.r.score-a.r.score).slice(0,8).map(x=>[x.t,+x.r.score.toFixed(2),+x.r.cov.toFixed(2)])}},clear:clearHL,open:()=>{panel.hidden=false;drawHist();if(!out.innerHTML)hello()},stats:()=>{if(!IDX)build();return {sentences:IDX.docs.length,vocab:IDX.vocab.length}}};
+})();
+
 </script></body></html>
